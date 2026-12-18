@@ -41,6 +41,18 @@ pub(crate) fn view3d_label(v: View3D) -> &'static str {
     crate::i18n::command_label(id, v.label())
 }
 
+/// A row of a 3D View menu in the interface's language: a camera layer by its name, a view by
+/// [`view3d_label`].
+pub(crate) fn choice_label(c: &three_d::ViewChoice) -> String {
+    c.camera.as_ref().map_or_else(|| view3d_label(c.view).to_string(), |(_, name)| name.clone())
+}
+
+/// The name of the view at layout position `pos`: the camera layer picked by name, else
+/// [`view3d_label`].
+pub(crate) fn pane_view_label(views: &three_d::Views3D, comp: &Comp, pos: usize) -> String {
+    views.picked_camera_name(comp, pos).map_or_else(|| view3d_label(views.view_at(pos)).to_string(), str::to_string)
+}
+
 /// Viewer mapping published each frame (for the control channel and other panels).
 #[derive(Clone, Copy, Debug)]
 pub struct ViewerMap {
@@ -304,6 +316,7 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     phase_guides(app, &ectx, &mut v);
     phase_layers(app, ui, &ectx, &mut v);
     phase_scene(app, &ectx, &mut v);
+    ov::draw_form_preview(app, &v.painter, &v.map, &ectx);
     phase_rigs(app, ui, &ectx, &mut v);
     let resp = phase_menu(app, ui, &ectx, &mut v);
     phase_hover(app, ui, &ectx, &resp, &mut v);
@@ -512,14 +525,15 @@ fn phase_frame(app: &mut EffectcraftApp, v: &mut Vw<'_>) {
     // The frame on screen. While a drag or a property scrub is rendering, the exact key changes
     // with every edit and its render is still in flight; the newest completed revision of the
     // same frame keeps the picture following the pointer instead of freezing until it stops.
-    if let Some((k, img)) = app.frames.get_for_viewer(&key, app.viewer_shown.as_ref().map(|(_, s)| s)) {
+    if let Some(frame) = app.frames.viewer_frame(&key, app.viewer_shown.as_ref().map(|(_, s)| s)) {
+        let k = frame.key;
         let stale = app.viewer_shown.as_ref().is_none_or(|(_, s)| *s != k);
         // A CPU frame goes up again when the magnification calls for another factor.
         let minify = minify_factor(app.session.prefs.viewer_zoom_smooth(), scale, (zoom * ppp) as f64);
         // (Half-float frames have no such texture: the display pass makes mips.)
-        let refit = !app.viewer_on_gpu() && app.viewer_tex.as_ref().is_some_and(|(_, _, m)| *m != minify);
+        let refit = !app.viewer_on_gpu() && app.viewer_tex.as_ref().is_some_and(|t| t.minify != minify);
         if stale || refit {
-            show_frame(app, &ctx, k, img, minify);
+            show_frame(app, &ctx, frame, minify);
         } else if let Some((_, s)) = app.viewer_shown.as_mut() {
             // The same frame at a later revision (an edit elsewhere, an undo): it shows that one.
             s.revision = k.revision;
@@ -929,13 +943,14 @@ fn phase_rigs(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, v: &m
 
     // Cameras and lights (wireframes) and the 3D view name.
     if comp.has_3d() {
-        let through_active = VIEW_CAM.with(|c| c.get()).is_none();
+        let views = app.session.state.views3d.get(&cid).cloned().unwrap_or_default();
+        let active = views.active();
+        let through = views.through_camera(comp, time, active);
         let handles = (app.ui.tool == Tool::Selection && app.layer_controls_visible()).then_some(&mut v.light_handles);
-        draw_rigs(app, &painter, &map, ectx, &selected, cam_state(ectx), through_active, None, handles);
-        let view = app.session.state.views3d.get(&cid).map(|v| v.current).unwrap_or_default();
-        let label = match (view, comp.active_camera(time)) {
-            (View3D::ActiveCamera, Some(c)) => crate::i18n::tr_args("Active Camera ({})", &[&c.name]),
-            (v, _) => view3d_label(v).to_string(),
+        draw_rigs(app, &painter, &map, ectx, &selected, cam_state(ectx), through.map(|l| l.id), None, handles);
+        let label = match (views.view_at(active), through) {
+            (View3D::ActiveCamera, Some(c)) if views.picked_camera_name(comp, active).is_none() => crate::i18n::tr_args("Active Camera ({})", &[&c.name]),
+            _ => pane_view_label(&views, comp, active),
         };
         painter.text(area.left_top() + vec2(12.0, 10.0), Align2::LEFT_TOP, label, Tokens::ui(12.0), t.text_dim);
     }
@@ -1008,7 +1023,6 @@ fn phase_menu(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, v: &m
         Vec::new()
     };
     let mut context_actions = Vec::new();
-    let copy_frame = crate::i18n::label(app, "comp.copyFrame", "Copy Frame to Clipboard");
     let menu = egui::Popup::context_menu(&resp).style(crate::widgets::menu_style);
     let open = forwarded.map(|_| egui::containers::SetOpenCommand::Bool(true));
     if open.is_some() { menu.open_memory(open) } else { menu }.show(|ui| {
@@ -1053,28 +1067,9 @@ fn phase_menu(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, v: &m
             super::timeline::layer_menu(ui, &context_layers, caps, (&mut app.auto, "viewer.layerMenu"), &mut context_actions);
         }
         ui.separator();
-        if ui.button(copy_frame).clicked() {
-            context_actions.push(("comp.copyFrame".to_owned(), serde_json::json!({"comp": cid.0})));
+        if let Some(action) = comp_entries(ui, &mut app.auto, &app.session, "viewer.context", cid) {
+            context_actions.push(action);
             ui.close();
-        }
-        // The comp this viewer shows, which is not always the active one.
-        let settings = ui.button(crate::i18n::tr("Composition Settings…"));
-        app.auto.add("viewer.context.settings", settings.rect, "Composition Settings…");
-        if settings.clicked() {
-            context_actions.push(("comp.settings".to_owned(), serde_json::json!({"comp": cid.0})));
-            ui.close();
-        }
-        let params = serde_json::json!({"comp": cid.0});
-        for (key, label, command) in [
-            ("essentialGraphics", "Open in Essential Graphics", "comp.openInEssentialGraphics"),
-            ("revealComp", "Reveal Composition in Project", "comp.revealInProject"),
-        ] {
-            let response = ui.button(crate::i18n::context_item(command, &params, label));
-            app.auto.add(&format!("viewer.context.{key}"), response.rect, label);
-            if response.clicked() {
-                context_actions.push((command.into(), params.clone()));
-                ui.close();
-            }
         }
         let preview = ui.menu_button(crate::i18n::command_label("", "Preview"), |ui| {
             let params = serde_json::json!({});
@@ -1121,6 +1116,33 @@ fn phase_menu(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, v: &m
         }
     }
     resp
+}
+
+const COMP_ENTRIES: [(&str, &str, &str, bool); 4] = [
+    ("copyFrame", "comp.copyFrame", "Copy Frame to Clipboard", true),
+    ("settings", "comp.settings", "Composition Settings…", false),
+    ("essentialGraphics", "comp.openInEssentialGraphics", "Open in Essential Graphics", false),
+    ("revealComp", "comp.revealInProject", "Reveal Composition in Project", false),
+];
+
+pub(crate) fn comp_entries(
+    ui: &mut egui::Ui,
+    auto: &mut crate::automation::Registry,
+    session: &effectcraft_engine::Session,
+    scope: &str,
+    comp: effectcraft_engine::project::ItemId,
+) -> Option<(String, serde_json::Value)> {
+    let params = serde_json::json!({"comp": comp.0});
+    let mut picked = None;
+    for (key, command, label, at_shown_time) in COMP_ENTRIES {
+        let response = ui.button(crate::i18n::context_item(command, &params, label));
+        auto.add(&format!("{scope}.{key}"), response.rect, label);
+        if response.clicked() {
+            let params = if at_shown_time { serde_json::json!({"comp": comp.0, "time": session.time_of(comp).seconds()}) } else { params.clone() };
+            picked = Some((command.to_owned(), params));
+        }
+    }
+    picked
 }
 
 /// Frames to step when wheel scrubbing is on, or `None` when this gesture should zoom or pan.
@@ -1750,7 +1772,7 @@ fn offset_move_layers(app: &mut EffectcraftApp, layers: &[MoveLayer], step: [f64
 fn set_move_positions(app: &mut EffectcraftApp, layers: &[MoveLayer], d: [f64; 2], merge: &str) {
     for (lid, p0, ax, ay) in layers {
         let v = json!([p0[0] + ax[0] * d[0] + ay[0] * d[1], p0[1] + ax[1] * d[0] + ay[1] * d[1], p0[2] + ax[2] * d[0] + ay[2] * d[1]]);
-        let _ = app.session.execute("prop.set", json!({"layer": lid.0, "path": "transform/position", "value": v, "merge": merge}));
+        let _ = app.session.execute("prop.set", json!({"layer": lid.0, "path": "transform/position", "value": v, "merge": merge, "editAllSelected": true}));
     }
 }
 
@@ -1824,7 +1846,9 @@ fn phase_drag(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, resp:
                 vt::snap_landed(&ctx, [landed.x, landed.y]);
                 for (lid, s0) in std::iter::once((layer, start_scale)).chain(others) {
                     let v = [s0[0] * f[0], s0[1] * f[1], s0[2]];
-                    let _ = app.session.execute("prop.set", json!({"layer": lid.0, "path": "transform/scale", "value": v, "merge": merge}));
+                    let _ = app
+                        .session
+                        .execute("prop.set", json!({"layer": lid.0, "path": "transform/scale", "value": v, "merge": merge, "editAllSelected": true}));
                 }
             }
             Gesture::Rotate { layer, pivot, sign, last_angle, turned, start_rot, others } => {
@@ -1835,10 +1859,14 @@ fn phase_drag(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, resp:
                 ui.data_mut(|dd| dd.insert_temp(gid, Gesture::Rotate { layer, pivot, sign, last_angle: ang, turned, start_rot, others: others.clone() }));
                 // Shift snaps the accumulated value (so 405° snaps to 1x +45°, not to 45°).
                 let r = rotate_value(start_rot, turned, mods.shift);
-                let _ = app.session.execute("prop.set", json!({"layer": layer.0, "path": "transform/rotation", "value": r, "merge": merge}));
+                let _ = app
+                    .session
+                    .execute("prop.set", json!({"layer": layer.0, "path": "transform/rotation", "value": r, "merge": merge, "editAllSelected": true}));
                 for (lid, r0, other) in others {
                     let v = r0 + other * (r - start_rot);
-                    let _ = app.session.execute("prop.set", json!({"layer": lid.0, "path": "transform/rotation", "value": v, "merge": merge}));
+                    let _ = app
+                        .session
+                        .execute("prop.set", json!({"layer": lid.0, "path": "transform/rotation", "value": v, "merge": merge, "editAllSelected": true}));
                 }
             }
             Gesture::Anchor { layer, start_anchor, start_pos, start, inv, l2p, own, anchor_only } => {
@@ -1854,12 +1882,16 @@ fn phase_drag(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, resp:
                 let b = inv.apply(gv2(start[0] + d[0] + sc[0], start[1] + d[1] + sc[1]));
                 let dl = gv2(b.x - a.x, b.y - a.y);
                 let na = [start_anchor[0] + dl.x, start_anchor[1] + dl.y, start_anchor[2]];
-                let _ = app.session.execute("prop.set", json!({"layer": layer.0, "path": "transform/anchor", "value": na, "merge": merge}));
+                let _ = app
+                    .session
+                    .execute("prop.set", json!({"layer": layer.0, "path": "transform/anchor", "value": na, "merge": merge, "editAllSelected": true}));
                 // Position follows so the layer stays put, unless Alt moves the anchor point alone.
                 if !anchor_only {
                     let dp = l2p.apply_vec(dl);
                     let np = [start_pos[0] + dp.x, start_pos[1] + dp.y, start_pos[2]];
-                    let _ = app.session.execute("prop.set", json!({"layer": layer.0, "path": "transform/position", "value": np, "merge": merge}));
+                    let _ = app
+                        .session
+                        .execute("prop.set", json!({"layer": layer.0, "path": "transform/position", "value": np, "merge": merge, "editAllSelected": true}));
                 }
             }
             Gesture::Camera { tool, cursor, pivot } => {

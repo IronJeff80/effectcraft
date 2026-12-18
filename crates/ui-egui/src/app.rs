@@ -72,6 +72,7 @@ impl EffectcraftApp {
             drag_step_applied: false,
             synthetic_in_flight_events: vec![],
             last_viewer_scale: None,
+            last_active_comp: None,
             viewer_base_scale: None,
             control_rx: None,
             #[cfg(not(target_arch = "wasm32"))]
@@ -100,6 +101,7 @@ impl EffectcraftApp {
             viewer_native: None,
             video_native: None,
             viewer_shown: None,
+            viewer_shown_render_time: None,
             crypto_probe_busy: Default::default(),
             viewer_image: None,
             viewer_f16: None,
