@@ -79,13 +79,13 @@ impl<E: Send, P: Send> Gops<E, P> {
     /// `progress` is told how many more frames are encoded, those kept for later calls
     /// included: after each pass, and once more (with none) before the batch is returned,
     /// so a batch served from the queues can still be stopped. Its error ends the batch.
-    pub async fn batch(
+    pub async fn batch<F: Send>(
         &mut self,
         job: &Cx<'_>,
         comp: &Comp,
         range: Range<u64>,
-        render: impl Fn(u64, Image) -> Vec<u8> + Send + Sync,
-        encode: impl Fn(&mut E, &[u8], u64) -> Result<(P, usize)> + Sync,
+        render: impl Fn(u64, Image) -> F + Send + Sync,
+        encode: impl Fn(&mut E, &F, u64) -> Result<(P, usize)> + Sync,
         mut progress: impl FnMut(u64) -> Result<()>,
     ) -> Result<Vec<P>> {
         let count = if self.closed { self.encoders.len() as u64 } else { 1 };
@@ -207,7 +207,7 @@ mod tests {
         let comp = cx.comp().unwrap();
         let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
         let mut gops = pool.install(|| Gops::new(&cx, 4, 16, 16, 13, || Ok(Vec::new()))).unwrap();
-        let encode = |seen: &mut Vec<u64>, _: &[u8], k| {
+        let encode = |seen: &mut Vec<u64>, _: &Vec<u8>, k| {
             if k == 12 {
                 return Err(crate::ExportError::Encode("last GOP failed".into()));
             }
